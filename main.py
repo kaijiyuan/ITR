@@ -8,11 +8,11 @@ import random
 from tqdm import tqdm
 warnings.filterwarnings("ignore")
 parser = argparse.ArgumentParser()
-parser.add_argument('--dataset', type=str, default='cora')
+parser.add_argument('--dataset', type=str, default='tolokers')
 parser.add_argument('--method_name', type=str, default='Model')
 parser.add_argument('--topK_list', type=list, default=[10, 20, 50])
 parser.add_argument('--update', type=int, default=30)
-parser.add_argument('--seed', type=int, default=72)
+parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--hidden2', type=int, default=64)
 parser.add_argument('--patience', type=int, default=30)
 parser.add_argument('--neg_times', type=int, default=1)
@@ -22,6 +22,11 @@ parser.add_argument('--weight_decay', type=float, default=5e-4)
 parser.add_argument('--lambda_xr', type=float, default=10)
 parser.add_argument('--lambda_ar', type=float, default=0.5)
 parser.add_argument('--train_fts_ratio', type=float, default=0.4)
+parser.add_argument('--data_root', type=str, default='data/all_data')
+parser.add_argument('--split_id', type=int, default=0)
+parser.add_argument('--missing_ratio', type=float, default=0.995)
+parser.add_argument('--epoch', type=int, default=None)
+parser.add_argument('--hidden1', type=int, default=None)
 parser.add_argument('--generative_flag', type=bool, default=True)
 parser.add_argument('--cuda', action='store_true', default=torch.cuda.is_available())
 args = parser.parse_args()
@@ -34,28 +39,32 @@ if args.cuda:
 if args.dataset == "cora":
     args.n_nodes = 2708
     args.feat = 1433
-    args.hidden1 = 200
-    args.epoch = 250
+    args.hidden1 = args.hidden1 or 200
+    args.epoch = args.epoch or 250
     args.n_cluster = 7
 elif args.dataset == "citeseer":
     args.n_nodes = 3327
     args.feat = 3703
-    args.hidden1 = 512
-    args.epoch = 400
+    args.hidden1 = args.hidden1 or 512
+    args.epoch = args.epoch or 400
     args.n_cluster = 6
 elif args.dataset == "amap":
     args.n_nodes = 7650
     args.feat = 745
-    args.hidden1 = 512
-    args.epoch = 8000
+    args.hidden1 = args.hidden1 or 512
+    args.epoch = args.epoch or 8000
     args.n_cluster = 8
 elif args.dataset == "amac":
     args.n_nodes = 13752
     args.feat = 767
-    args.hidden1 = 512
-    args.epoch = 8000
+    args.hidden1 = args.hidden1 or 512
+    args.epoch = args.epoch or 8000
+elif args.dataset in DGL_DATASETS:
+    args.hidden1 = args.hidden1 or 512
+    args.epoch = args.epoch or 250
+    args.n_cluster = 2
 else:
-    print("Error!")
+    raise ValueError("Unsupported dataset: {}".format(args.dataset))
 
 if __name__ == "__main__":
     adj, norm_adj, true_features, node_labels = load_data(args)

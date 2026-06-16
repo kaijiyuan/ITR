@@ -6,10 +6,13 @@ import pickle as pkl
 import torch.nn.functional as F
 import pickle
 import os
-from sklearn.svm import SVC
 import numpy as np
 from sklearn.utils import shuffle
 import networkx as nx
+from sklearn.metrics import average_precision_score, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
+
+DGL_DATASETS = ('tolokers', 'reddit', 'weibo', 'questions', 'yelp')
+LEGACY_DATASETS = ('cora', 'citeseer', 'amac', 'amap')
 
 
 def parse_index_file(filename):
@@ -126,7 +129,9 @@ class SparseGraph:
 
 def load_data(args):
     print('loading dataset: {}'.format(args.dataset))
-    if args.dataset in ['cora', 'citeseer']:
+    if args.dataset in DGL_DATASETS:
+        adj, adj_norm, features, labels = load_dgl_data(args)
+    elif args.dataset in ['cora', 'citeseer']:
         names = ['x', 'y', 'tx', 'ty', 'allx', 'ally', 'graph']
         objects = []
         for i in range(len(names)):
@@ -203,11 +208,91 @@ def load_data(args):
         print('Cannot process this dataset!')
         raise Exception
 
-    pickle.dump(adj.to_dense().numpy(), open(os.path.join(os.getcwd(), 'features', '{}_sp_adj.pkl'.format(args.dataset)), 'wb'))
-    if args.dataset in ['cora', 'citeseer', 'amap', 'amac']:
-        pickle.dump(labels.numpy(), open(os.path.join(os.getcwd(), 'data', args.dataset, '{}_labels.pkl'.format(args.dataset)), 'wb'))
+    ensure_output_dirs(args)
+    if args.dataset in LEGACY_DATASETS:
+        pickle.dump(adj.to_dense().numpy(), open(os.path.join(os.getcwd(), 'features', '{}_sp_adj.pkl'.format(args.dataset)), 'wb'))
+    pickle.dump(labels.numpy(), open(os.path.join(os.getcwd(), 'data', args.dataset, '{}_labels.pkl'.format(args.dataset)), 'wb'))
+    args.node_labels = labels
 
     return adj, adj_norm, features, labels
+
+
+def ensure_output_dirs(args):
+    os.makedirs(os.path.join(os.getcwd(), 'features'), exist_ok=True)
+    os.makedirs(os.path.join(os.getcwd(), 'model'), exist_ok=True)
+    os.makedirs(os.path.join(os.getcwd(), 'data', args.dataset), exist_ok=True)
+
+
+def resolve_dgl_dataset_path(args):
+    data_root = getattr(args, 'data_root', 'data/all_data')
+    candidates = []
+    if os.path.isabs(data_root):
+        candidates.append(os.path.join(data_root, args.dataset))
+    else:
+        candidates.append(os.path.join(os.getcwd(), data_root, args.dataset))
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), data_root, args.dataset))
+
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+
+    raise FileNotFoundError('Dataset file not found. Tried: {}'.format(', '.join(candidates)))
+
+
+def scipy_sparse_to_torch_sparse(mx):
+    mx = mx.tocoo()
+    indices = torch.from_numpy(np.stack([mx.row, mx.col], axis=0).astype(np.int64)).long()
+    values = torch.from_numpy(mx.data.astype(np.float32)).float()
+    return torch.sparse.FloatTensor(indices, values, torch.Size(mx.shape))
+
+
+def load_dgl_data(args):
+    try:
+        from dgl.data.utils import load_graphs
+    except ImportError as exc:
+        raise ImportError(
+            'DGL is required for datasets {}. Use the environment at '
+            'E:\\FISF\\.conda-fisf or install dgl in the current environment.'
+            .format(DGL_DATASETS)
+        ) from exc
+
+    path = resolve_dgl_dataset_path(args)
+    graphs, _ = load_graphs(path)
+    if len(graphs) != 1:
+        raise ValueError('Expected 1 graph in {}, got {}'.format(path, len(graphs)))
+
+    graph = graphs[0]
+    required_fields = ('feature', 'label', 'train_masks', 'val_masks', 'test_masks')
+    missing_fields = [field for field in required_fields if field not in graph.ndata]
+    if missing_fields:
+        raise KeyError('Missing node fields in {}: {}'.format(path, missing_fields))
+
+    features = graph.ndata['feature'].float()
+    labels = graph.ndata['label'].long().view(-1)
+    args.train_masks = graph.ndata['train_masks'].bool()
+    args.val_masks = graph.ndata['val_masks'].bool()
+    args.test_masks = graph.ndata['test_masks'].bool()
+    src, dst = graph.edges()
+    edge_values = np.ones(src.numel(), dtype=np.float32)
+    adj = sp.coo_matrix(
+        (edge_values, (src.cpu().numpy(), dst.cpu().numpy())),
+        shape=(graph.num_nodes(), graph.num_nodes()),
+        dtype=np.float32,
+    )
+    adj = adj + adj.T
+    adj.data = np.ones_like(adj.data)
+    adj = adj.tocoo()
+
+    if not args.generative_flag:
+        features = normalize_features(sp.csr_matrix(features.cpu().numpy()))
+        features = torch.from_numpy(np.array(features.todense())).float()
+
+    args.n_nodes = graph.num_nodes()
+    args.feat = features.shape[1]
+    args.n_cluster = int(labels.max().item() + 1)
+
+    adj_norm = normalize_adj(adj + sp.eye(adj.shape[0]))
+    return scipy_sparse_to_torch_sparse(adj), scipy_sparse_to_torch_sparse(adj_norm), features, labels
 
 
 def load_generated_features(path):
@@ -241,57 +326,42 @@ def accuracy(output, labels):
     return correct / len(labels)
 
 
-def cal_accuracy(train_fts, train_lbls, test_fts, test_lbls):
-    clf = SVC(gamma='auto')
-    clf.fit(train_fts, train_lbls)
+def binary_classification_metrics(probs, labels, threshold):
+    preds = (probs >= threshold).astype(np.int64)
+    labels = labels.astype(np.int64)
+    if len(np.unique(labels)) < 2:
+        auc = float('nan')
+        pr_auc = float('nan')
+    else:
+        auc = roc_auc_score(labels, probs)
+        pr_auc = average_precision_score(labels, probs)
+    tn, fp, fn, tp = confusion_matrix(labels, preds, labels=[0, 1]).ravel()
+    sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    return {
+        'auc': float(auc),
+        'pr_auc': float(pr_auc),
+        'macro_f1': float(f1_score(labels, preds, average='macro', zero_division=0)),
+        'gmean': float(np.sqrt(sensitivity * specificity)),
+        'fraud_f1': float(f1_score(labels, preds, pos_label=1, zero_division=0)),
+        'fraud_precision': float(precision_score(labels, preds, pos_label=1, zero_division=0)),
+        'fraud_recall': float(recall_score(labels, preds, pos_label=1, zero_division=0)),
+    }
 
-    preds_lbls = clf.predict(test_fts)
-    acc = accuracy(preds_lbls, test_lbls)
-    return acc
 
-
-def RECALL_NDCG(estimated_fts, true_fts, topN=10):
-    preds = np.argsort(-estimated_fts, axis=1)
-    preds = preds[:, :topN]
-
-    gt = [np.where(true_fts[i, :] != 0)[0] for i in range(true_fts.shape[0])]
-    recall_list = []
-    ndcg_list = []
-    for i in range(preds.shape[0]):
-        if len(gt[i]) != 0:
-            if np.sum(estimated_fts[i, :]) != 0:
-                recall = len(set(preds[i, :]) & set(gt[i])) * 1.0 / len(set(gt[i]))
-                recall_list.append(recall)
-
-                intersec = np.array(list(set(preds[i, :]) & set(gt[i])))
-                if len(intersec) > 0:
-                    dcg = [np.where(preds[i, :] == ele)[0] for ele in intersec]
-                    dcg = np.sum([1.0 / (np.log2(x + 1 + 1)) for x in dcg])
-                    idcg = np.sum([1.0 / (np.log2(x + 1 + 1)) for x in range(len(gt[i]))])
-                    ndcg = dcg * 1.0 / idcg
-                else:
-                    ndcg = 0.0
-                ndcg_list.append(ndcg)
-            else:
-                temp_preds = shuffle(np.arange(estimated_fts.shape[1]))[:topN]
-
-                recall = len(set(temp_preds) & set(gt[i])) * 1.0 / len(set(gt[i]))
-                recall_list.append(recall)
-
-                intersec = np.array(list(set(temp_preds) & set(gt[i])))
-                if len(intersec) > 0:
-                    dcg = [np.where(temp_preds == ele)[0] for ele in intersec]
-                    dcg = np.sum([1.0 / (np.log2(x + 1 + 1)) for x in dcg])
-                    idcg = np.sum([1.0 / (np.log2(x + 1 + 1)) for x in range(len(gt[i]))])
-                    ndcg = dcg * 1.0 / idcg
-                else:
-                    ndcg = 0.0
-                ndcg_list.append(ndcg)
-
-    avg_recall = np.mean(recall_list)
-    avg_ndcg = np.mean(ndcg_list)
-
-    return avg_recall, avg_ndcg
+def find_best_threshold_from_probs(probs, labels, metric='gmean'):
+    fixed = [i / 20 for i in range(2, 19)]
+    adaptive = np.quantile(probs, np.linspace(0.0, 1.0, 101)).tolist()
+    thresholds = sorted({float(t) for t in fixed + adaptive if 0.0 <= float(t) <= 1.0})
+    best_threshold = 0.5
+    best_score = float('-inf')
+    for threshold in thresholds:
+        metrics = binary_classification_metrics(probs, labels, threshold)
+        score = metrics[metric]
+        if np.isfinite(score) and score > best_score:
+            best_score = score
+            best_threshold = threshold
+    return best_threshold, best_score
 
 
 class MLP(nn.Module):
@@ -368,6 +438,61 @@ def class_eva(train_fts, train_lbls, test_fts, test_lbls):
     return np.max(acc_list)
 
 
+def evaluate_downstream_mlp(args, features, labels):
+    if not all(hasattr(args, name) for name in ('cls_train_idx', 'cls_val_idx', 'cls_test_idx')):
+        return None
+
+    device = torch.device('cuda' if args.cuda and torch.cuda.is_available() else 'cpu')
+    features = torch.as_tensor(features, dtype=torch.float32, device=device)
+    labels = torch.as_tensor(labels, dtype=torch.long, device=device)
+    train_idx = args.cls_train_idx.to(device)
+    val_idx = args.cls_val_idx.to(device)
+    test_idx = args.cls_test_idx.to(device)
+
+    n_class = int(labels.max().item() + 1)
+    model = MLP(features.shape[1], args.hidden2, n_class).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+
+    best_state = None
+    best_val_loss = float('inf')
+    bad_counter = 0
+    patience = getattr(args, 'patience', 30)
+    for epoch in range(getattr(args, 'downstream_epochs', 1000)):
+        model.train()
+        optimizer.zero_grad()
+        output = model(features)
+        loss = F.nll_loss(output[train_idx], labels[train_idx])
+        loss.backward()
+        optimizer.step()
+
+        model.eval()
+        with torch.no_grad():
+            output = model(features)
+            val_loss = F.nll_loss(output[val_idx], labels[val_idx]).item()
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            bad_counter = 0
+        else:
+            bad_counter += 1
+        if bad_counter >= patience:
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        output = model(features)
+        probs = torch.exp(output[:, 1]).detach().cpu().numpy()
+        labels_np = labels.detach().cpu().numpy()
+        val_np = val_idx.detach().cpu().numpy()
+        test_np = test_idx.detach().cpu().numpy()
+
+    threshold, val_score = find_best_threshold_from_probs(probs[val_np], labels_np[val_np], metric='gmean')
+    metrics = binary_classification_metrics(probs[test_np], labels_np[test_np], threshold)
+    return metrics
+
+
 def observed_data_process(args, adj, train_fts_idx, true_features):
     adj_train = sp.csr_matrix(adj.to_dense()[train_fts_idx, :][:, train_fts_idx])
     adj_train = normalize_adj(adj_train + sp.eye(adj_train.shape[0]))
@@ -417,13 +542,42 @@ def adj_loss_process(args, norm_adj):
 
 
 def data_split(args, adj):
-    shuffled_nodes = shuffle(np.arange(adj.shape[0]), random_state=args.seed)
-    train_fts_idx = torch.from_numpy(shuffled_nodes[:int(args.train_fts_ratio * adj.shape[0])]).long()
-    vali_fts_idx = torch.from_numpy(
-        shuffled_nodes[
-        int(args.train_fts_ratio * adj.shape[0]):int((args.train_fts_ratio + 0.1) * adj.shape[0])]).long()
-    test_fts_idx = torch.from_numpy(shuffled_nodes[int((args.train_fts_ratio + 0.1) * adj.shape[0]):]).long()
-    vali_test_fts_idx = torch.from_numpy(shuffled_nodes[int(args.train_fts_ratio * adj.shape[0]):]).long()
+    if args.dataset in DGL_DATASETS:
+        split_id = getattr(args, 'split_id', 0)
+        train_masks = args.train_masks
+        val_masks = args.val_masks
+        test_masks = args.test_masks
+        num_splits = train_masks.shape[1]
+        if split_id < 0 or split_id >= num_splits:
+            raise ValueError('split_id must be in [0, {}], got {}'.format(num_splits - 1, split_id))
+        args.cls_train_idx = torch.where(train_masks[:, split_id])[0].long()
+        args.cls_val_idx = torch.where(val_masks[:, split_id])[0].long()
+        args.cls_test_idx = torch.where(test_masks[:, split_id])[0].long()
+
+        missing_ratio = getattr(args, 'missing_ratio', 0.995)
+        if missing_ratio < 0.0 or missing_ratio >= 1.0:
+            raise ValueError('missing_ratio must be in [0.0, 1.0), got {}'.format(missing_ratio))
+        shuffled_nodes = shuffle(np.arange(adj.shape[0]), random_state=args.seed)
+        observed_count = max(1, int(round((1.0 - missing_ratio) * adj.shape[0])))
+        observed_nodes = np.sort(shuffled_nodes[:observed_count])
+        missing_nodes = np.sort(shuffled_nodes[observed_count:])
+        train_fts_idx = torch.from_numpy(observed_nodes).long()
+        vali_fts_idx = torch.LongTensor([])
+        test_fts_idx = torch.from_numpy(missing_nodes).long()
+        vali_test_fts_idx = test_fts_idx
+        print(
+            'Feature masking: keep {} nodes, mask {} nodes ({:.3f}%).'.format(
+                len(train_fts_idx), len(test_fts_idx), len(test_fts_idx) * 100.0 / adj.shape[0]
+            )
+        )
+    else:
+        shuffled_nodes = shuffle(np.arange(adj.shape[0]), random_state=args.seed)
+        train_fts_idx = torch.from_numpy(shuffled_nodes[:int(args.train_fts_ratio * adj.shape[0])]).long()
+        vali_fts_idx = torch.from_numpy(
+            shuffled_nodes[
+            int(args.train_fts_ratio * adj.shape[0]):int((args.train_fts_ratio + 0.1) * adj.shape[0])]).long()
+        test_fts_idx = torch.from_numpy(shuffled_nodes[int((args.train_fts_ratio + 0.1) * adj.shape[0]):]).long()
+        vali_test_fts_idx = torch.from_numpy(shuffled_nodes[int(args.train_fts_ratio * adj.shape[0]):]).long()
 
     print("Dataset loading done!")
     pickle.dump(test_fts_idx,
@@ -433,7 +587,7 @@ def data_split(args, adj):
 
 
 def loss_weight(args, true_features, train_fts_idx):
-    if args.dataset in ['cora', 'citeseer', 'amac', 'amap']:
+    if args.dataset in LEGACY_DATASETS + DGL_DATASETS:
         fts_loss_func = fts_loss_discrete
         pos_weight = torch.sum(true_features[train_fts_idx] == 0.0).item() / (
             torch.sum(true_features[train_fts_idx] != 0.0).item())
@@ -524,7 +678,7 @@ def adj_update(args, A, Z_f, cosine_similarity):
 
 
 def save_generative_fts(args, gene_X, T, train_fts_idx, vali_fts_idx, test_fts_idx):
-    if args.dataset in ['cora', 'citeseer', 'amap', 'amac']:
+    if args.dataset in LEGACY_DATASETS + DGL_DATASETS:
         output_fts = 1.0 / (1.0 + np.exp(-gene_X))
     else:
         output_fts = None
@@ -546,6 +700,7 @@ def save_generative_fts(args, gene_X, T, train_fts_idx, vali_fts_idx, test_fts_i
     save_fts[vali_fts_idx_arr] = vali_fts
     save_fts[test_fts_idx_arr] = output_fts
     pickle.dump(save_fts, open(os.path.join(os.getcwd(), 'features', 'final_gene_fts_train_ratio_{}_{}.pkl'.format(args.dataset, args.train_fts_ratio, )), 'wb'))
+    return save_fts
 
 
 def test_model(args, model, T, X_o, A_o, D, A, A_temp, train_id, vali_id, vali_test_id, test_id):
@@ -558,14 +713,18 @@ def test_model(args, model, T, X_o, A_o, D, A, A_temp, train_id, vali_id, vali_t
     print('Profiling performance on {}:'.format(args.dataset))
     if args.cuda:
         gene_fts = gene_fts.data.cpu().numpy()
-        gt_fts = T[test_id].cpu().numpy()
     else:
         gene_fts = gene_fts.data.numpy()
-        gt_fts = T[test_id].numpy()
-    for topK in args.topK_list:
-        avg_recall, avg_ndcg = RECALL_NDCG(gene_fts, gt_fts, topN=topK)
-        print('tpoK: {}, recall: {}, ndcg: {}'.format(topK, avg_recall, avg_ndcg))
-    save_generative_fts(args, gene_fts, T, train_id, vali_id, test_id)
+    completed_features = save_generative_fts(args, gene_fts, T, train_id, vali_id, test_id)
+    downstream_metrics = evaluate_downstream_mlp(args, completed_features, args.node_labels)
+    if downstream_metrics is not None:
+        print(
+            '[Downstream-MLP] '
+            'AUC={auc:.4f} | PR-AUC={pr_auc:.4f} | Macro-F1={macro_f1:.4f} | '
+            'GMean={gmean:.4f} | Fraud-F1={fraud_f1:.4f} | '
+            'Fraud-Precision={fraud_precision:.4f} | '
+            'Fraud-Recall={fraud_recall:.4f}'.format(**downstream_metrics)
+        )
     if args.cuda:
         T = T.cpu().data.numpy()
     else:

@@ -1,0 +1,4 @@
+data/all_data/
+reference/
+__pycache__/
+*.py[cod]
