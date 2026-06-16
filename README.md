@@ -1,85 +1,180 @@
-[python-img]: https://img.shields.io/github/languages/top/WxTu/ITR?color=lightgrey
-[stars-img]: https://img.shields.io/github/stars/WxTu/ITR?color=yellow
-[stars-url]: https://github.com/WxTu/ITR/stargazers
-[fork-img]: https://img.shields.io/github/forks/WxTu/ITR?color=lightblue&label=fork
-[fork-url]: https://github.com/WxTu/ITR/network/members
-[visitors-img]: https://visitor-badge.glitch.me/badge?page_id=WxTu/ITR
-[adgc-url]: https://github.com/WxTu/ITR
+# ITR
 
+This repository contains an adapted implementation of **Initializing Then Refining (ITR)** for graph attribute imputation followed by downstream node classification.
 
-## Paper
-[![Made with Python][python-img]][adgc-url]
-[![GitHub stars][stars-img]][stars-url]
-[![GitHub forks][fork-img]][fork-url]
-[![visitors][visitors-img]][adgc-url]
+The current workflow is configured for five DGL binary graph datasets:
 
-Source code for the paper "Initializing Then Refining: A Simple Graph Attribute Imputation Network"<br>
+- `tolokers`
+- `reddit`
+- `weibo`
+- `questions`
+- `yelp`
 
-W. Tu, S. Zhou, X. Liu, Y. Liu, Z. Cai, E. Zhu, C. Zhang, and J. Cheng.<br>
+The downstream task is **MLP-only node classification**. Feature imputation quality metrics such as Recall/NDCG are no longer reported in the main workflow.
 
-Accepted by IJCAI 2022. [[Paper]](https://github.com/WxTu/ITR/blob/master/ITR-final.pdf) <br>
+## Environment
 
+The code has been checked with the existing local environment:
 
-
-## Installation
-
-Clone this repo.
-```bash
-git clone https://github.com/WxTu/ITR.git
+```powershell
+E:\FISF\.conda-fisf\python.exe
 ```
 
-* Python 3.7.11
-* [Pytorch (1.9.0)](https://pytorch.org/)
-* Numpy 1.25.1
-* Sklearn 1.0.2
-* Torchvision 0.10.0
-* Matplotlib 3.5.1
+Known working versions:
 
-
-## Preparation
-
-We adopt four datasets in total, including Cora, Citeseer, Amazon Computer, and Amazon Photo. To train ITR on these datasets, please download them from [Baidu Cloud](https://pan.baidu.com/s/1mtmLy7ottCVB6fAjnlUo9A) (access code: 1234).
-
-
-## Code Structure & Usage
-
-Here we provide an implementation of Initializing Then Refining (ITR) in PyTorch, along with an execution example on Cora (or Citeseer) dataset (due to file size limit). The repository is organised as follows:
-
-- `ITR.py`: defines the architecture of the whole network.
-- `utils.py`: defines some functions about data processing, evaluation metrics, and others.
-- `main.py`: the entry point for training and testing.
-- `test_X.py` and `test_AX.py`: about downstream tasks.
-
-Finally, `main.py` puts all of the above together and may be used to execute a full training run on Cora (or Citeseer).
-
-<span id="jump2"></span>
-
-## Architecture
-<div align=center><img width="800" height="330" src="./figure/1.jpg"/></div>
-
-## Contact
-[wenxuantu@163.com](wenxuantu@163.com)
-
-Any discussions or concerns are welcomed!
-
-## Citation & License
-If you use this code for your research, please cite our paper.
-```
-@inproceedings{2022ITR,
-  title={Initializing Then Refining: A Simple Graph Attribute Imputation Network},
-  author={Wenxuan Tu and Sihang Zhou and Xinwang Liu and Yue Liu and Zhiping Cai and En Zhu and Changwang Zhang and Jieren Cheng},
-  booktitle={Proceedings of The Thirty-First International Joint Conference on Artificial Intelligence},
-  pages={3494-3500},
-  year={2022}
-}
+```text
+Python 3.10.20
+torch 2.3.0+cu121
+dgl 2.2.1
+CUDA 12.1
 ```
 
-All rights reserved.
-Licensed under the [Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0). 
+Required Python packages:
 
-The code is released for academic research use only. For commercial use, please contact [wenxuantu@163.com].
+```text
+torch
+dgl
+numpy
+scipy
+scikit-learn
+networkx
+tqdm
+```
 
-## Acknowledgement
+If using the existing environment, run commands with:
 
-X. Chen, S. Chen, J. Yao, et al. Learning on Attribute-Missing Graphs. IEEE TPAMI, 2022.<br/> 
---[https://github.com/xuChenSJTU/SAT-master-online](https://github.com/xuChenSJTU/SAT-master-online)
+```powershell
+E:\FISF\.conda-fisf\python.exe main.py --dataset tolokers
+```
+
+## Data Layout
+
+Datasets are not tracked by git. Put the DGL graph files under:
+
+```text
+data/all_data/
+```
+
+Expected layout:
+
+```text
+data/all_data/tolokers
+data/all_data/reddit
+data/all_data/weibo
+data/all_data/questions
+data/all_data/yelp
+```
+
+Each DGL graph must contain these node fields:
+
+```text
+feature
+label
+train_masks
+val_masks
+test_masks
+```
+
+The default split is `split_id=0`.
+
+## Run
+
+From the repository root:
+
+```powershell
+cd E:\ITR\ITR
+E:\FISF\.conda-fisf\python.exe main.py --dataset tolokers
+```
+
+Run another dataset:
+
+```powershell
+E:\FISF\.conda-fisf\python.exe main.py --dataset reddit
+```
+
+Common options:
+
+```text
+--dataset         Dataset name. One of tolokers, reddit, weibo, questions, yelp.
+--data_root       Dataset directory. Default: data/all_data
+--split_id        Dataset split column. Default: 0
+--seed            Random seed. Default: 0
+--missing_ratio   Node attribute masking ratio. Default: 0.995
+--epoch           ITR training epochs. Default for DGL datasets: 250
+--hidden1         First hidden dimension. Default for DGL datasets: 512
+--hidden2         Second hidden dimension and MLP hidden size. Default: 64
+--lr              Learning rate. Default: 0.001
+--weight_decay    Weight decay. Default: 5e-4
+--cuda            Use CUDA when available.
+```
+
+Example with explicit split and seed:
+
+```powershell
+E:\FISF\.conda-fisf\python.exe main.py --dataset weibo --split_id 0 --seed 0 --missing_ratio 0.995
+```
+
+## Current Masking Logic
+
+For DGL datasets, the code first reads the dataset-provided classification split:
+
+```text
+train_masks[:, split_id]
+val_masks[:, split_id]
+test_masks[:, split_id]
+```
+
+Then it applies attribute masking over the whole graph by randomly keeping only:
+
+```text
+1 - missing_ratio
+```
+
+of nodes as observed-feature nodes. With the default `missing_ratio=0.995`, about `0.5%` of nodes keep their full attributes and about `99.5%` of nodes are treated as attribute-missing nodes.
+
+The random selection is controlled by `--seed`.
+
+## Downstream Evaluation
+
+After ITR generates features for masked nodes, the completed feature matrix is evaluated with an MLP classifier only.
+
+Reported metrics:
+
+```text
+AUC
+PR-AUC
+Macro-F1
+GMean
+Fraud-F1
+Fraud-Precision
+Fraud-Recall
+```
+
+The classification threshold is selected internally on the validation split by GMean, then applied to the test split. The threshold itself is not printed as a final metric.
+
+## Outputs
+
+Runtime outputs are written under:
+
+```text
+model/
+features/
+data/<dataset>/
+```
+
+These are generated artifacts and should not be committed unless explicitly needed.
+
+## Notes
+
+Large datasets such as `questions` and `yelp` can still be memory-intensive because parts of the original ITR implementation use dense `N x N` operations. Data loading and split handling support these datasets, but full training may require additional sparse-memory optimization.
+
+## Original Paper
+
+This project is based on:
+
+```text
+Initializing Then Refining: A Simple Graph Attribute Imputation Network
+IJCAI 2022
+```
+
+Please cite the original paper if you use this code for research.
